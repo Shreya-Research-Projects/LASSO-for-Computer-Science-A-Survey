@@ -1,0 +1,477 @@
+---
+title: "Lasso for Computer Science: A Survey"
+author: "Shreya Majumdar"
+date: "November 17, 2022"
+output:
+  pdf_document: default
+  html_document: default
+editor_options:
+  chunk_output_type: inline
+---
+
+## Setup
+
+-   All packages are loaded once here, and a small set of helper functions is defined to avoid repeating the same data-loading / model-fitting / plotting code throughout the document.
+
+```{r}
+# One-time setup: install Bioconductor package containing the golub data set
+if (!require("BiocManager", quietly = TRUE))
+  install.packages("BiocManager")
+BiocManager::install("multtest")
+```
+
+```{r setup, message = FALSE, warning = FALSE}
+# load packages
+library(glmnet)
+library(ggplot2)
+library(boot)
+library(Ecdat)
+library(caret)
+library(multtest)
+```
+
+```{r}
+# ---- Data loading helpers -----------------------------------------------------
+
+# Read the monthly bank returns data set and convert to percent returns
+load_bank_returns <- function(path = "ret_banks.csv") {
+  dat <- read.csv(path, check.names = FALSE, row.names = 1)
+  100 * dat
+}
+
+# Normalize a dataframe and split data frame into a predictor matrix X and response vector Y,
+# using `response_col` as the response and all other columns as predictors
+prepare_XY <- function(dat, response_col) {
+  X <- as.matrix(dat[, colnames(dat) != response_col])
+  Y <- dat[[response_col]]
+  list(X = X, Y = Y)
+}
+```
+
+```{r}
+# ---- Model fitting / evaluation helpers ---------------------------------------
+
+# Run cv.glmnet for a given alpha (0 = ridge, 1 = lasso) and return both
+# the fitted cv.glmnet object and a ggplot of the CV curve
+# note that by default, glmnet normalizes variables, eliminating the need to separately normalize in data processing
+fit_cv_glmnet <- function(X, Y, alpha, title,
+                           lambda_seq = 10^seq(5, -5, by = -0.1),
+                           nfolds = 10, standardize = TRUE) {
+  cvfit <- cv.glmnet(x = X, y = Y, alpha = alpha, lambda = lambda_seq,
+                      nfolds = nfolds, standardize = standardize)
+
+  plot_data <- data.frame(
+    lambda = cvfit$lambda,
+    cvm = cvfit$cvm,
+    cvup = cvfit$cvup,
+    cvlo = cvfit$cvlo
+  )
+
+  p <- ggplot(plot_data, aes(x = log(lambda), y = cvm)) +
+    geom_point(color = "red") +
+    geom_errorbar(aes(ymin = cvlo, ymax = cvup), color = "darkgrey") +
+    theme_minimal() +
+    labs(y = cvfit$name, x = "Log Lambda", title = title)
+
+  list(cvfit = cvfit, plot = p)
+}
+
+# Fit glmnet at a chosen lambda, and report coefficients + MSE on
+# (optionally held-out) data
+fit_and_evaluate <- function(X, Y, alpha, lambda, newX = X, newY = Y) {
+  fit <- glmnet(x = X, y = Y, alpha = alpha, lambda = lambda)
+  betas <- coef(fit)
+  preds <- predict(fit, newx = newX, s = lambda)
+  mse <- mean((newY - preds)^2)
+  list(fit = fit, betas = betas, mse = mse)
+}
+
+# Simple wrapper for the repeated bank-return scatter plots below
+plot_returns <- function(x, y, xlab, ylab, title) {
+  plot(x = x, y = y, xlab = xlab, ylab = ylab, main = title,
+       pch = 19, col = "blue")
+}
+```
+
+## Motivation: Multiple Linear Regression (MLR) with many predictors
+
+-   Consider a MLR with numerical response $Y$ and many predictors $X_1, X_2, \ldots, X_p$ using $n$ samples, where $n \approx p$ or even $n < p$.
+
+-   Ordinary Least Squares (OLS) does not work (well), because of multicollinearity and overfitting.
+
+-   Examples:
+
+    -   Identifying a handful of genes (out of thousands) associated with certain diseases
+    -   Identifying key brain regions relevant for certain cognitive tasks or neurological disorders using fMRI/EEG signals on hundreds of brain regions
+
+-   Two common strategies:
+
+    -   **Selection**: Select a handful of important predictors $X$, then fit a regression model
+    -   **Shrinkage**: Build a complex model with all predictors, but force most regression coefficients to be very small in magnitude
+
+-   The LASSO (Least Absolute Shrinkage and Selection Operator) performs both simultaneously, and is a popular machine learning algorithm.
+
+### A case study: US financial Crisis (2007-09)
+
+-   When the financial system is in stress, we want to understand which banks are connected to which other banks.
+
+-   Reason: If the financial system is under severe stress, we can only save a handful of firms using taxpayers' dollars. Which ones should we save first?
+
+    -   One argument is to save the ones which are *connected* to many other firms and avoid spillover of shock throughout the entire system.
+    -   Example: Lehman Brothers collapse led to widespread shock through the financial system.
+
+-   We will work with a data set of monthly stock returns of 25 large banks in a three year period (2005 July - 2008 June). This is a few months before Lehman Brothers declared bankruptcy, and the crisis *officially* began.
+
+```{r}
+dat <- load_bank_returns("/Users/shreya/Documents/Cornell/High Dimensional Statistics/4 High-dimensional Statistics/ret_banks.csv")
+```
+
+## Strategy I: Variable selection
+
+-   The simplest strategy is to measure $Cor(Y, X_1)$, $Cor(Y, X_2)$, ..., and pick a handful with strong correlation.
+
+    -   Pro: very simple to compute, often gives good idea of the main picture
+    -   Con: does not differential between *direct* and *indirect* associations.
+
+-   MLR offers a way to tease out stronger, direct associations from the weaker, indirect ones.
+
+### Case Study: which banks are connected to Bank of America (BoA)?
+
+-   To guess the level of connectivity of BoA to the system, we will ask: which bank's returns are strongly associated with BoA's return? BoA is the second column in the data frame `dat`.
+
+-   Let us try a few (Citi, JP Morgan Chase, Wells Fargo) first.
+
+```{r}
+cor(dat[,2], dat[,1])
+cor(dat[,2], dat[,3])
+cor(dat[,2], dat[,4])
+```
+
+```{r}
+cor(dat[,1], dat[,3])
+cor(dat[,1], dat[,4])
+cor(dat[,3], dat[,4])
+```
+
+```{r}
+plot_returns(dat[,2], dat[,1],
+             "Bank of America Corp Returns", "Citigroup Inc Returns",
+             "Monthly Stock Returns Citigroup vs. Bank of America")
+```
+
+```{r}
+plot_returns(dat[,2], dat[,3],
+             "Bank of America Corp Returns", "JPMorgan Chase & Co Returns",
+             "Monthly Stock Returns JPMorgan Chase vs. Bank of America")
+```
+
+```{r}
+plot_returns(dat[,2], dat[,4],
+             "Bank of America Corp Returns", "Wells Fargo & Co Returns",
+             "Monthly Stock Returns Wells Fargo vs. Bank of America")
+```
+
+Question: given $p = 24$ firms and $n = 36$ data points, is it possible to systematically pick out the *strong*, *direct* connections?
+
+## OLS on Financial Data
+
+The first attempt to answer this question is to apply OLS to the 24 firms.
+
+```{r}
+# fit model to the data on 24 firms
+fit_all <- glm(`BANK OF AMERICA CORP` ~ ., data = dat)
+summary(fit_all)
+```
+
+After fitting the OLS model, we need to assess the model fit. A standard approach is to use the MSE (prediction error), but with a small number of observations, leave-one-out cross-validation can be a more reliable assessment of fit.
+
+```{r}
+# initial assessment using MSE seems good. MSE appears small
+mse <- mean(residuals(fit_all)^2)
+cat("Mean Squared error for the model is: ", mse)
+```
+
+```{r}
+# however, the leave-one-out cross-validation error is significantly larger
+loocv_result <- cv.glm(dat, fit_all, K = nrow(dat))
+loocv_mse <- loocv_result$delta[1]
+cat("Leave-one-out cross-validation error for the model is: ", loocv_mse)
+```
+
+## Ridge Regression on Financial Data
+
+```{r}
+xy_fin <- prepare_XY(dat, "BANK OF AMERICA CORP")
+
+ridge_fin <- fit_cv_glmnet(
+  xy_fin$X, xy_fin$Y, alpha = 0, nfolds = nrow(xy_fin$X),
+  title = "Cross Validation Curve for Ridge Regression on Financial Data from 24 Large Banks 2005-2008"
+)
+best_lambda <- ridge_fin$cvfit$lambda.min
+```
+
+```{r}
+print(ridge_fin$plot)
+```
+
+```{r}
+# the best lambda
+cat("The optimal choice of lambda for this data set is: ", best_lambda)
+```
+
+```{r}
+# fit using the optimal lambda
+ridge_fin_fit <- fit_and_evaluate(xy_fin$X, xy_fin$Y, alpha = 0, lambda = best_lambda)
+ridge_fin_fit$betas
+```
+
+MSE
+
+```{r}
+ridge_fin_fit$mse
+```
+
+### Subset Selection Strategies
+
+-   Given a response $Y$ and many potential predictors $X_1, X_2, \ldots, X_p$, statisticians in 70s and 80s experimented with *subset selection* algorithms for variable selection.
+
+-   The *best subset selection* strategy starts like this:
+
+    -   Regress $Y \sim X_1$, $Y \sim X_2$, ..., $Y \sim X_p$ to pick the *best subset of size 1*. Call this model $\mathcal{M}_1$.
+    -   Regress $Y \sim X_1 + X_2$, $Y \sim X_1 + X_3$, ..., $Y \sim X_1 + X_p$, $Y \sim X_2 + X_3$, ..., $Y \sim X_2 + X_p$, ... to pick the *best subset of size 2*. Call this model $\mathcal{M}_2$.
+    -   ...
+    -   $Y \sim X_1, ..., X_p$ to pick the *best subset of size p*. Call this model $\mathcal{M}_p$.
+
+-   Two problems with this approach:
+
+    -   need to fit a large ($2^p$) number of models
+    -   how to pick the best model among $\mathcal{M}_1, \ldots, \mathcal{M}_p$?
+
+-   The *forward stepwise regression* takes a *greedy* approach to reduce the computational complexity. It works like this:
+
+    -   Regress $Y \sim X_1$, $Y \sim X_2$, ..., $Y \sim X_p$ to pick the *best subset of size 1*. Call this model $\mathcal{M}_1$.
+    -   Keep adding one predictor at a time to $\mathcal{M}_1$, and find the *best model of size 2*. For example, if $\mathcal{M}_1 = \{X_3\}$, try fitting $Y \sim X_1 + X_3$, $Y \sim X_2+ X_3$, $Y \sim X_4 + X_3$, ..., $Y \sim X_p+ X_3$. Pick the one with the largest $R^2$. Call this model $\mathcal{M}_2$.
+    -   ...
+
+-   This reduces runtime, but still faces two problems:
+
+    -   The forward stepwise regression models $\mathcal{M}_2$, $\mathcal{M}_3, \ldots$, are not really the *best subsets* of size $2, 3, ...$. If the data is slightly perturbed, these models may also change drastically.
+    -   How to pick the best model among $\mathcal{M}_1, \ldots, \mathcal{M}_p$?
+
+## Strategy II: Improve estimation and prediction with shrinkage
+
+-   Suppose we are not keen to *select* a handful of variables, but rather build a model with low prediction error (on test data). The *shrinkage* approach using *ridge regression* offers a solution to this problem.
+
+-   Assume a linear model with $n$ samples and $p$ variables $Y_{n \times 1} = X_{n \times p} \beta_{p \times 1} + \varepsilon_{n \times 1}$.
+
+-   [Picture on white board, map to data]
+
+```{r}
+# Same predictors/response as the ridge model above (BoA vs. the rest)
+Y <- xy_fin$Y
+X <- xy_fin$X
+```
+
+-   Ridge regression solves the following problem for a *tuning parameter* $\lambda > 0$:
+
+$$
+\hat{\beta}_{ridge} = \min_\beta \|Y - X\beta\|^2 + \lambda \|\beta\|^2, ~~~~ \|\beta\|^2 = \beta_1^2 + \ldots + \beta_p^2
+$$
+
+-   The ridge solution has a *closed form*:
+
+$$
+\hat{\beta}_{ridge} = (X^\top X + \lambda I)^{-1} X^\top Y.
+$$
+
+-   $\lambda$ induces *shrinkage*, pushes all the coefficients towards $0$ (*but not exactly* $0$).
+
+    -   Larger $\lambda$ means larger shrinkage and smaller coefficients in $\hat{\beta}$.
+    -   $\lambda = 0$ means ordinary least squares (OLS) regression.
+    -   **NOTE:** It is highly recommended to center and scale your predictors before using ridge. Otherwise predictors with smaller variance will be shrunk towards zero more than they should.
+
+-   With the right choice of penalty $\lambda$, ridge regression can tackle overfitting / multicollinearity problems and provide good prediction error on new data sets.
+
+## Selecting tuning parameter with cross-validation (CV)
+
+-   When we do subset selection (best subset or forward stepwise), how do we pick the best models among $\mathcal{M}_1, \mathcal{M}_2, \ldots, \mathcal{M}_p$? Comparing $R^2$ is not fair, since some models have more variables (hence more complex) than the other.
+
+-   When we do ridge regression, how do we pick the right *tuning parameter* $\lambda$? As before, comparing $R^2$ is not fair since models with smaller $\lambda$ will have larger betas (hence more complex) than the ones with larger $\lambda$.
+
+-   The strategy of cross-validation (CV) offers an objective answer to this question. It works as follows:
+
+    -   Divide the data into $K$ (roughly) equal parts, called *folds*. Now create a horserace among the competing models on the following $K$ separate competitions.
+    -   **Competition 1**: Fit each of the competing models on a *training set* consisting of folds $k = 2, 3, 4, \ldots, K$. For each model, calculate prediction error on the data in the first fold ($k=1$ used as *test set*). Store these prediction errors.
+    -   **Competition 2**: Fit each of the competing models on a *training set* consisting of folds $k = 1, 3, 4, \ldots, K$. For each model, calculate prediction error on the data in the first fold ($k=2$ used as *test set*).
+    -   **Competition 3**: ...
+    -   ...
+    -   ...
+    -   **Competition K**.
+
+-   Pick the *winning* model as the one which produced the least prediction error (total over $K$ competitions). This total prediction error is called the **Cross-validation (CV) error**.
+
+-   Plot the CV error of the models against the tuning parameter that captures their complexity.
+
+    -   For subset selection, that parameter is the number of variables in the fitted model
+    -   For ridge regression, that parameter is $\lambda$
+    -   If your model is working, this curve should have a nice U-shape, showing there is a good model which is neither too simple nor too complicated, and yet explains the data well
+
+## LASSO: Least Absolute Shrinkage and Selection Operator
+
+-   In 1995, Robert Tibshirani showed that it is possible to achieve both (shrinkage and selection) by solving a different optimization problem. This is called the LASSO.
+
+$$
+\hat{\beta}_{Lasso} = \min_\beta \|Y - X \beta \|^2 + \lambda \| \beta \|_1, ~~~~~ \|\beta\|_1 = \sum_{j=1}^p |\beta_j|.
+$$
+
+-   A brief history: variant of the core idea was already in the air, check out two closely relevant works *basis pursuit* by David Donoho and *non-negative garotte* by Leo Breiman.
+
+-   Unlike ridge, Lasso does not offer a **closed form solution**, except for few special cases.
+
+-   Use Lasso in R, see the regularization paths, check which variables entered early.
+
+```{r}
+fit.l1 <- glmnet(x = X, y = Y,
+                  family = "gaussian",
+                  standardize = TRUE,
+                  lambda = NULL)
+plot(fit.l1, xvar = "lambda", label = TRUE)
+```
+
+-   Now do a cross-validation to pick a good tuning parameter $\lambda$.
+
+```{r}
+fit.l1.cv <- cv.glmnet(x = X, y = Y, nfolds = 5)
+plot(fit.l1.cv)
+log(fit.l1.cv$lambda.min)
+log(fit.l1.cv$lambda.1se)
+```
+
+-   Now let us look into the fitted models for `lambda.min` and `lambda.1se`.
+
+```{r}
+lambda.min.idx <- which(fit.l1$lambda == fit.l1.cv$lambda.min)
+lambda.min.idx
+round(fit.l1$beta[,lambda.min.idx], 3)
+
+lambda.min.1se <- which(fit.l1$lambda == fit.l1.cv$lambda.1se)
+lambda.min.1se
+round(fit.l1$beta[, lambda.min.1se], 3)
+```
+
+## Genomics example
+
+[ADD THE CONTEXT FROM THIS DATA SET]
+
+```{r}
+data(golub)
+gene_X <- t(golub)
+gene_Y <- golub.cl
+
+train_idx <- createDataPartition(gene_Y, p = 0.7, list = FALSE)
+
+train_gene_X <- gene_X[train_idx, ]
+train_gene_Y <- gene_Y[train_idx]
+test_gene_X  <- gene_X[-train_idx, ]
+test_gene_Y  <- gene_Y[-train_idx]
+```
+
+```{r}
+# significantly more observations than columns means OLS cannot be applied to model this data set
+obs <- nrow(gene_X) 
+cols <- ncol(gene_X)
+cat("There are", obs, "observations and", cols, "predictors")
+```
+
+### Ridge Regression
+
+```{r}
+gene_fit_ridge <- fit_cv_glmnet(train_gene_X, train_gene_Y, alpha = 0,
+  title = "Cross Validation Curve for Ridge Regression on Leukemia mRNA Data"
+)
+best_lambda_ridge_gene <- gene_fit_ridge$cvfit$lambda.min
+plot(gene_fit_ridge$cvfit)
+```
+
+```{r}
+best_lambda
+```
+
+```{r}
+ridge_gene_fit <- fit_and_evaluate(train_X, train_Y, alpha = 0, lambda = best_lambda,
+                                    newX = test_X, newY = test_Y)
+print(ridge_gene_fit$betas[abs(ridge_gene_fit$betas) > 0.01])
+```
+
+```{r}
+hi <- ridge_gene_fit$betas[abs(ridge_gene_fit$betas) > 0.01]
+length(as.matrix(hi))
+```
+
+```{r}
+ridge_gene_fit$mse
+```
+
+LASSO on Genomics data with 30-70 test train split
+
+```{r}
+LASSO_gene <- fit_cv_glmnet(
+  train_X, train_Y, alpha = 1,
+  title = "Cross Validation Curve for LASSO on mRNA Data for Leukemia Classification"
+)
+best_lambda <- LASSO_gene$cvfit$lambda.min
+```
+
+```{r}
+print(LASSO_gene$plot)
+```
+
+```{r}
+best_lambda
+```
+
+```{r}
+LASSO_gene_fit <- fit_and_evaluate(train_X, train_Y, alpha = 1, lambda = best_lambda,
+                                    newX = test_X, newY = test_Y)
+betas <- LASSO_gene_fit$betas
+print(betas[abs(betas) > 0])
+which(abs(betas) > 0)
+```
+
+```{r}
+hi <- betas[abs(betas) > 0.01]
+length(as.matrix(hi))
+```
+
+```{r}
+LASSO_gene_fit$mse
+```
+
+LASSO on Financial Data with leave-one-out validation!
+
+-   Reuses the `dat` and `xy_fin` (X, Y) objects created earlier — no need to re-read the CSV or rebuild the predictor matrix.
+
+```{r}
+lasso_fin <- fit_cv_glmnet(
+  xy_fin$X, xy_fin$Y, alpha = 1,
+  title = "Cross Validation Curve for LASSO on Financial Data from 24 Large Banks 2005-2008"
+)
+best_lambda <- lasso_fin$cvfit$lambda.min
+```
+
+```{r}
+print(lasso_fin$plot)
+```
+
+```{r}
+best_lambda
+```
+
+```{r}
+lasso_fin_fit <- fit_and_evaluate(xy_fin$X, xy_fin$Y, alpha = 1, lambda = best_lambda)
+lasso_fin_fit$betas
+```
+
+```{r}
+lasso_fin_fit$mse
+```
